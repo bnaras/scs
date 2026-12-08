@@ -1,0 +1,106 @@
+# Fork only (bnaras/scs), never for upstream.
+#
+# CRAN's r-oldrel-macos-arm64 check of scs 3.3.2 segfaults in tinytest (address
+# 0x1, first replayed problem complex_PSD). That machine: macOS 13.7.8, R 4.5.2
+# Patched, GNU Fortran 14.2, scs compiled with Apple clang 14.0.3 (Xcode 14.3.x).
+# GitHub has no Xcode older than 16.0, so this is the closest available: the
+# oldest Xcode, CRAN's R 4.5.2 installer, gfortran 14.2. Three tarballs:
+#   cran332    CRAN's scs 3.3.2 (the control; must crash for this to say anything)
+#   florian333 FlorianSchwendinger/scs ffad098 (3.3.3-1, cones.c fix #19)
+#   ours333    bnaras/scs ab1fdd0 (3.3.3-1 + aa.c hidden lengths)
+name: oldmac-3way
+
+on:
+  push:
+    branches: [ci-oldmac]
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: macos-15
+    name: ${{ matrix.variant }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: cran332
+            ref: ''
+          - variant: florian333
+            ref: ffad0983e06aaa1b91625ec2baec03d3b2c4e5ef
+          - variant: ours333
+            ref: ab1fdd049439edecc7890c41c2e87eb58c0ac98d
+
+    steps:
+      - name: Select Xcode 16.0 (oldest on the runner)
+        run: |
+          test "$(uname -m)" = arm64
+          sudo xcode-select -s /Applications/Xcode_16.0.app
+          sw_vers
+          clang --version
+          xcrun --show-sdk-version
+
+      - name: Install CRAN's R 4.5.2 and gfortran 14.2
+        run: |
+          curl -fsSL -o R.pkg https://cloud.r-project.org/bin/macosx/big-sur-arm64/base/R-4.5.2-arm64.pkg
+          curl -fsSL -o gfortran.pkg https://mac.r-project.org/tools/gfortran-14.2-universal.pkg
+          sudo installer -pkg R.pkg -target /
+          sudo installer -pkg gfortran.pkg -target /
+          rm R.pkg gfortran.pkg
+          R --version | head -1
+          R --version | head -1 | grep -q 'R version 4.5.2'
+          mkdir -p "$HOME/Rlib"
+          echo "R_LIBS_USER=$HOME/Rlib" >> "$GITHUB_ENV"
+          which clang
+          echo "CC:     $(R CMD config CC)"
+          echo "CFLAGS: $(R CMD config CFLAGS)"
+          echo "FLIBS:  $(R CMD config FLIBS)"
+          Rscript -e 'print(La_library()); print(extSoftVersion()["BLAS"])'
+
+      - name: Install test dependencies
+        run: |
+          Rscript -e 'options(repos = c(CRAN = "https://cloud.r-project.org")); install.packages(c("slam", "tinytest"))'
+          Rscript -e 'print(sapply(c("Matrix", "slam", "tinytest"), function(p) as.character(packageVersion(p))))'
+
+      - name: Check out the source
+        if: matrix.ref != ''
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.variant == 'florian333' && 'FlorianSchwendinger/scs' || 'bnaras/scs' }}
+          ref: ${{ matrix.ref }}
+          submodules: true
+          path: src
+
+      - name: Build the tarball
+        if: matrix.ref != ''
+        run: |
+          mkdir -p tarball
+          cd tarball
+          R CMD build ../src
+          ls -l
+
+      - name: Download CRAN's scs 3.3.2
+        if: matrix.ref == ''
+        run: |
+          mkdir -p tarball
+          Rscript -e 'options(repos = c(CRAN = "https://cloud.r-project.org")); stopifnot(available.packages()["scs", "Version"] == "3.3.2"); download.packages("scs", destdir = "tarball", type = "source")'
+          echo "87ef25b17d55d9b6ab515762eadde4d47c25a0ceaa4f4b33ffd48d60519d10e6  tarball/scs_3.3.2.tar.gz" | shasum -a 256 -c -
+
+      - name: R CMD check
+        run: |
+          cd tarball
+          shasum -a 256 scs_*.tar.gz
+          R CMD check --no-manual scs_*.tar.gz
+
+      - name: Show the compile lines and the test output
+        if: always()
+        run: |
+          cd tarball
+          grep -E '^clang|^Apple clang|scs\.so' scs.Rcheck/00install.out | head -20 || true
+          for f in scs.Rcheck/tests/tinytest.Rout*; do echo "== $f"; tail -40 "$f"; done || true
+
+      - name: Upload the check directory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scs-Rcheck-${{ matrix.variant }}
+          path: tarball/scs.Rcheck
