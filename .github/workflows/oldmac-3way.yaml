@@ -13,6 +13,7 @@ name: oldmac-3way
 on:
   push:
     branches: [ci-oldmac]
+    paths: ['.github/workflows/oldmac-3way.yaml']
   workflow_dispatch:
 
 jobs:

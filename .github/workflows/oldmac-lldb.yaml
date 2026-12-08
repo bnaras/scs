@@ -1,0 +1,88 @@
+# Fork only (bnaras/scs), never for upstream.
+#
+# oldmac-3way reproduced CRAN's r-oldrel-macos-arm64 segfault (address 0x1, first
+# replayed problem complex_PSD) for scs 3.3.2, ffad098 and ab1fdd0 alike, on
+# macos-15 with Xcode 16.0, CRAN's R 4.5.2 and gfortran 14.2. This job gets the
+# C-level stack on the same setup, for this branch's source (ab1fdd0 + CI files):
+#   1. a plain run, then macOS's crash report (the exact CRAN R binary);
+#   2. the same run under lldb (R's exec binary re-signed ad hoc first, since a
+#      notarized hardened-runtime binary cannot be debugged).
+name: oldmac-lldb
+
+on:
+  push:
+    branches: [ci-oldmac]
+    paths: ['.github/workflows/oldmac-lldb.yaml', '.github/ci/**']
+  workflow_dispatch:
+
+jobs:
+  lldb:
+    runs-on: macos-15
+    steps:
+      - name: Select Xcode 16.0 (oldest on the runner)
+        run: |
+          test "$(uname -m)" = arm64
+          sudo xcode-select -s /Applications/Xcode_16.0.app
+          sw_vers
+          clang --version
+          lldb --version
+
+      - name: Install CRAN's R 4.5.2 and gfortran 14.2
+        run: |
+          curl -fsSL -o R.pkg https://cloud.r-project.org/bin/macosx/big-sur-arm64/base/R-4.5.2-arm64.pkg
+          curl -fsSL -o gfortran.pkg https://mac.r-project.org/tools/gfortran-14.2-universal.pkg
+          sudo installer -pkg R.pkg -target /
+          sudo installer -pkg gfortran.pkg -target /
+          rm R.pkg gfortran.pkg
+          R --version | head -1 | grep -q 'R version 4.5.2'
+          mkdir -p "$HOME/Rlib"
+          echo "R_LIBS_USER=$HOME/Rlib" >> "$GITHUB_ENV"
+
+      - name: Install test dependencies
+        run: Rscript -e 'options(repos = c(CRAN = "https://cloud.r-project.org")); install.packages(c("slam", "tinytest"))'
+
+      - name: Check out this branch
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+          path: src
+
+      - name: Install scs in place (object files kept for debug info)
+        run: |
+          git -C src log --oneline -3
+          R CMD INSTALL src
+
+      - name: Plain run, then macOS's crash report
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          Rscript src/.github/ci/replay_crash.R || echo "exit status $?"
+          sleep 15
+          mkdir -p crash
+          cp ~/Library/Logs/DiagnosticReports/R*.ips crash/ 2>/dev/null || true
+          ls -la crash ~/Library/Logs/DiagnosticReports 2>/dev/null || true
+          for f in crash/*.ips; do [ -f "$f" ] && head -c 60000 "$f"; done || true
+
+      - name: Allow debugging R
+        run: |
+          RX=/Library/Frameworks/R.framework/Resources/bin/exec/R
+          codesign -dv --verbose=4 "$RX" 2>&1 | grep -E 'flags|Identifier|Authority' || true
+          sudo codesign --force --sign - "$RX"
+          codesign -dv --verbose=4 "$RX" 2>&1 | grep -E 'flags|Identifier|Authority' || true
+          sudo DevToolsSecurity -enable
+
+      - name: Run under lldb
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          sudo -E R -d lldb --debugger-args="-b -o run -K $GITHUB_WORKSPACE/src/.github/ci/crash.lldb" \
+            --vanilla -f src/.github/ci/replay_crash.R < /dev/null 2>&1 | tee lldb.log
+
+      - name: Upload the crash report and the lldb log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oldmac-lldb
+          path: |
+            crash
+            lldb.log

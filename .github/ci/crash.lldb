@@ -1,0 +1,11 @@
+thread backtrace all
+frame select 0
+register read
+disassemble --pc --count 24
+image lookup --address $pc --verbose
+frame select 1
+frame variable
+frame select 2
+frame variable
+process kill
+quit
