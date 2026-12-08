@@ -1,0 +1,74 @@
+# Fork only (bnaras/scs), never for upstream.
+#
+# oldmac-lldb's crash report put CRAN's r-oldrel-macos-arm64 segfault inside R's
+# LAPACK (zheev -> zhetrd -> zhetd2, at its ZDOTC call), with CRAN's R 4.5.2
+# using Accelerate's vecLib as BLAS. This job checks that on the same setup:
+#   1. plain R, no scs: eigen() of a complex Hermitian matrix with vecLib
+#      (expected to crash);
+#   2. the same after switching R to its reference BLAS (expected to pass);
+#   3. CRAN's scs 3.3.2 R CMD check with the reference BLAS (expected to pass).
+name: oldmac-confirm
+
+on:
+  push:
+    branches: [ci-oldmac]
+    paths: ['.github/workflows/oldmac-confirm.yaml', '.github/ci/eigen_check.R']
+  workflow_dispatch:
+
+jobs:
+  confirm:
+    runs-on: macos-15
+    steps:
+      - name: Select Xcode 16.0 (oldest on the runner)
+        run: |
+          test "$(uname -m)" = arm64
+          sudo xcode-select -s /Applications/Xcode_16.0.app
+          sw_vers
+          clang --version
+
+      - name: Install CRAN's R 4.5.2 and gfortran 14.2
+        run: |
+          curl -fsSL -o R.pkg https://cloud.r-project.org/bin/macosx/big-sur-arm64/base/R-4.5.2-arm64.pkg
+          curl -fsSL -o gfortran.pkg https://mac.r-project.org/tools/gfortran-14.2-universal.pkg
+          sudo installer -pkg R.pkg -target /
+          sudo installer -pkg gfortran.pkg -target /
+          rm R.pkg gfortran.pkg
+          R --version | head -1 | grep -q 'R version 4.5.2'
+          mkdir -p "$HOME/Rlib"
+          echo "R_LIBS_USER=$HOME/Rlib" >> "$GITHUB_ENV"
+          ls -la /Library/Frameworks/R.framework/Resources/lib/ | grep -i -E 'blas|lapack'
+
+      - name: Check out this branch
+        uses: actions/checkout@v4
+        with:
+          path: src
+
+      - name: 1. eigen() with vecLib (expected to crash)
+        run: Rscript src/.github/ci/eigen_check.R || echo "eigen_check.R exit status $?"
+
+      - name: Switch R to its reference BLAS
+        run: |
+          cd /Library/Frameworks/R.framework/Resources/lib
+          test -f libRblas.0.dylib
+          sudo ln -sf libRblas.0.dylib libRblas.dylib
+          ls -la | grep -i blas
+          Rscript -e 'print(extSoftVersion()["BLAS"])'
+
+      - name: 2. eigen() with the reference BLAS (expected to pass)
+        run: Rscript src/.github/ci/eigen_check.R
+
+      - name: Install test dependencies
+        run: Rscript -e 'options(repos = c(CRAN = "https://cloud.r-project.org")); install.packages(c("slam", "tinytest"))'
+
+      - name: 3. CRAN's scs 3.3.2, R CMD check with the reference BLAS (expected to pass)
+        run: |
+          mkdir -p tarball
+          Rscript -e 'options(repos = c(CRAN = "https://cloud.r-project.org")); stopifnot(available.packages()["scs", "Version"] == "3.3.2"); download.packages("scs", destdir = "tarball", type = "source")'
+          echo "87ef25b17d55d9b6ab515762eadde4d47c25a0ceaa4f4b33ffd48d60519d10e6  tarball/scs_3.3.2.tar.gz" | shasum -a 256 -c -
+          cd tarball
+          R CMD check --no-manual scs_3.3.2.tar.gz
+
+      - name: Show the test output
+        if: always()
+        run: |
+          for f in tarball/scs.Rcheck/tests/tinytest.Rout*; do echo "== $f"; tail -40 "$f"; done || true
